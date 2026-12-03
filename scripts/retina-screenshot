@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.1.9"
+VERSION="1.1.10"
 SCALE=2
 SETTLE_DELAY="${RETINASHOT_SETTLE_DELAY:-1.0}"
 RESTORE_DELAY="${RETINASHOT_RESTORE_DELAY:-0.12}"
@@ -52,6 +52,7 @@ REGION_OFFSET_Y=0
 ORIGINAL_WINDOW=''
 ORIGINAL_ADDRESS=""
 ORIGINAL_WORKSPACE=""
+ORIGINAL_PEERS='[]'
 ORIGINAL_MONITOR=""
 ORIGINAL_MONITOR_ID=""
 ORIGINAL_AT_X=0
@@ -222,6 +223,42 @@ configure_output() {
   fi
 }
 
+create_capture_output() {
+  local status=0
+  if [[ $HYPRLAND_LUA == 1 ]]; then
+    # Omarchy can reclaim a workspace for an output with this name as soon as
+    # it appears. Skip just this addition, leaving other monitor events alone.
+    "$HYPRCTL" eval "
+      local manager = o and o.workspaces
+      if manager and type(manager.reconcile) == 'function' and not manager.retina_output_guard then
+        local reconcile = manager.reconcile
+        local function guard(added, gone)
+          if added ~= $(lua_quote "$OUTPUT_NAME") then return reconcile(added, gone) end
+          manager.reconcile = reconcile
+          manager.retina_output_guard = nil
+        end
+        manager.retina_output_guard = reconcile
+        manager.reconcile = guard
+      end
+    " >/dev/null || return 1
+  fi
+
+  "$HYPRCTL" output create headless "$OUTPUT_NAME" >/dev/null || status=$?
+  ((status != 0)) || OUTPUT_CREATED=1
+
+  if [[ $HYPRLAND_LUA == 1 ]]; then
+    # Also disarm the guard if creation failed or Omarchy did not emit an event.
+    "$HYPRCTL" eval '
+      local manager = o and o.workspaces
+      if manager and manager.retina_output_guard then
+        manager.reconcile = manager.retina_output_guard
+        manager.retina_output_guard = nil
+      end
+    ' >/dev/null || return 1
+  fi
+  return "$status"
+}
+
 set_no_hw_cursors() {
   local value=$1
   if [[ $HYPRLAND_LUA == 1 ]]; then
@@ -293,29 +330,95 @@ client_json() {
     '.[] | select(.address == $address)' | head -n1
 }
 
+recovery_client_json() {
+  hypr_json clients | jq -c --arg address "$ORIGINAL_ADDRESS" --argjson peers "$ORIGINAL_PEERS" '
+    (first(.[] | select(.address == $address)) //
+     first(.[] | select(.address as $id | $peers | index($id)))) // empty
+  '
+}
+
+output_is_empty() {
+  hypr_json workspaces | jq -e --arg name "$OUTPUT_NAME" \
+    'all(.[]; .monitor != $name or .windows == 0)' >/dev/null
+}
+
+capture_output() {
+  hypr_json monitors all | jq -c --arg name "$OUTPUT_NAME" \
+    '.[] | select(.name == $name and .disabled != true)'
+}
+
+output_has_capture_mode() {
+  jq -e --argjson width "$VIRTUAL_WIDTH" --argjson height "$VIRTUAL_HEIGHT" \
+    --argjson scale "$SCALE" \
+    '.width == $width and .height == $height and .scale == $scale and (.transform // 0) == 0' \
+    <<<"$1" >/dev/null
+}
+
+check_capture_target() {
+  local output current
+  output=$(capture_output) && output_has_capture_mode "$output" || \
+    fail "the temporary output lost its requested high-DPI mode during capture"
+  current=$(client_json) || fail "could not query the selected window during capture"
+  jq -e --argjson monitor "$HEADLESS_ID" --arg workspace "$ORIGINAL_WORKSPACE" \
+    --argjson output "$output" '
+      $output.id == $monitor and .monitor == $monitor and .workspace.name == $workspace
+    ' <<<"$current" >/dev/null || fail "the selected window or its workspace moved during capture"
+}
+
+check_capture_dimensions() {
+  local -a bytes
+  # The PNG IHDR stores width and height as two big-endian integers.
+  read -r -a bytes < <(od -An -v -tu1 -j16 -N8 -- "$CAPTURE_FILE") || return 1
+  (( ${#bytes[@]} == 8 )) || return 1
+  (( (bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]) == CAPTURE_WIDTH * SCALE &&
+     (bytes[4] << 24 | bytes[5] << 16 | bytes[6] << 8 | bytes[7]) == CAPTURE_HEIGHT * SCALE ))
+}
+
 # Workspace numbers can change after monitor events. The target window's
 # address is the stable handle; never recreate a saved workspace name blindly.
 restore_workspace() {
-  local current workspace monitor_now
-  current=$(client_json 2>/dev/null) || return 1
-  [[ -n $current ]] || return 1
+  local current workspace monitor_now monitors
+  current=$(recovery_client_json 2>/dev/null) || return 1
+  if [[ -z $current ]]; then
+    output_is_empty
+    return
+  fi
   workspace=$(jq -r '.workspace.name // empty' <<<"$current")
   [[ -n $workspace && $workspace != special:* ]] || return 1
   RESTORE_WORKSPACE=$workspace
   monitor_now=$(hypr_json workspaces | jq -r --arg name "$workspace" \
     '.[] | select(.name == $name) | .monitor' | head -n1) || return 1
   if [[ $monitor_now != "$ORIGINAL_MONITOR" ]]; then
+    # Give a briefly disconnected source a chance to return.
+    for _ in {1..20}; do
+      monitors=$(hypr_json monitors 2>/dev/null) || return 1
+      if jq -e --arg monitor "$ORIGINAL_MONITOR" 'any(.[]; .name == $monitor)' \
+        <<<"$monitors" >/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    jq -e --arg monitor "$ORIGINAL_MONITOR" 'any(.[]; .name == $monitor)' \
+      <<<"$monitors" >/dev/null || return 1
+    # Reconciliation on reconnect may already have renamed the workspace.
+    current=$(recovery_client_json 2>/dev/null) || return 1
+    if [[ -z $current ]]; then
+      output_is_empty
+      return
+    fi
+    workspace=$(jq -er '.workspace.name | select(length > 0 and (startswith("special:") | not))' \
+      <<<"$current") || return 1
     move_workspace_to_monitor "$workspace" "$ORIGINAL_MONITOR" || return 1
   fi
   # The monitor may have reconnected under another numeric ID. Verify its name
   # against a fresh client/monitor snapshot rather than the original monitor ID.
   for _ in {1..20}; do
-    current=$(client_json 2>/dev/null || true)
+    current=$(recovery_client_json 2>/dev/null || true)
     if [[ -n $current ]]; then
       RESTORE_WORKSPACE=$(jq -r '.workspace.name // empty' <<<"$current")
       if hypr_json monitors all | jq -e --arg name "$ORIGINAL_MONITOR" \
         --argjson id "$(jq -r '.monitor // -1' <<<"$current")" \
-        'any(.[]; .name == $name and .id == $id)' >/dev/null; then
+        'any(.[]; .name == $name and .id == $id and .disabled != true)' >/dev/null; then
         return 0
       fi
     fi
@@ -400,7 +503,7 @@ cleanup_freeze() {
 cleanup_layout() {
   local current="" current_monitor="" current_geometry=""
   local previous_geometry="" active_workspace="" stable_count=0 current_monitor_name=""
-  local layout_changed=0
+  local layout_changed=0 output
   set +e
   if ((WORKSPACE_MOVED == 1 || OUTPUT_CREATED == 1)); then
     layout_changed=1
@@ -417,8 +520,14 @@ cleanup_layout() {
   fi
 
   if [[ $OUTPUT_CREATED == 1 && -n $OUTPUT_NAME ]]; then
+    if ! output_is_empty; then
+      RESTORE_FAILED=1
+      ERROR_MESSAGE="Could not confirm $OUTPUT_NAME is empty; temporary output retained for recovery"
+      return 0
+    fi
     log "removing temporary output $OUTPUT_NAME"
-    if ! "$HYPRCTL" output remove "$OUTPUT_NAME" >/dev/null 2>&1; then
+    if ! "$HYPRCTL" output remove "$OUTPUT_NAME" >/dev/null 2>&1 ||
+      ! output=$(capture_output) || [[ -n $output ]]; then
       RESTORE_FAILED=1
       ERROR_MESSAGE="Could not remove temporary output $OUTPUT_NAME"
     fi
@@ -430,9 +539,12 @@ cleanup_layout() {
     if ! restore_workspace; then
       RESTORE_FAILED=1
       ERROR_MESSAGE="Workspace restoration changed after temporary output removal"
-    else
+    elif [[ -n $RESTORE_WORKSPACE ]]; then
       focus_monitor "$ORIGINAL_MONITOR" || true
       focus_workspace "$RESTORE_WORKSPACE" || true
+      if [[ $RESTORE_WORKSPACE != "$ORIGINAL_WORKSPACE" ]]; then
+        ERROR_MESSAGE="Omarchy changed workspace $ORIGINAL_WORKSPACE to $RESTORE_WORKSPACE; the windows were returned to $ORIGINAL_MONITOR"
+      fi
     fi
   fi
 
@@ -478,6 +590,34 @@ cleanup_layout() {
   set -e
 }
 
+publish_capture() {
+  if [[ $DO_COPY == 1 ]]; then
+    # wl-copy stays alive to serve the Wayland clipboard.
+    if ! timeout --signal=TERM --kill-after=2s 15s \
+      "$WL_COPY" --type image/png 9>&- <"$CAPTURE_FILE"; then
+      ERROR_MESSAGE="Could not copy the screenshot to the clipboard"
+      return 1
+    fi
+  fi
+
+  if [[ $DO_SAVE == 1 ]]; then
+    local basename suffix=1
+    basename="retina-screenshot-$(date +'%Y-%m-%d_%H-%M-%S')"
+    FINAL_PATH="$OUTPUT_DIR/$basename.png"
+    while [[ -e $FINAL_PATH ]]; do
+      FINAL_PATH="$OUTPUT_DIR/$basename-$suffix.png"
+      ((suffix += 1))
+    done
+    if ! mv -- "$CAPTURE_FILE" "$FINAL_PATH"; then
+      ERROR_MESSAGE="Could not save the screenshot"
+      return 1
+    fi
+    printf '%s\n' "$FINAL_PATH"
+  else
+    printf '%s\n' "copied"
+  fi
+}
+
 finish() {
   local status=$?
   trap - EXIT INT TERM
@@ -488,6 +628,9 @@ finish() {
   fi
   cleanup_layout
   ((RESTORE_FAILED == 0)) || status=1
+  if ((WORKSPACE_MOVED)) && [[ -n $RESTORE_WORKSPACE && $RESTORE_WORKSPACE != "$ORIGINAL_WORKSPACE" ]]; then
+    status=1
+  fi
   # Keep the original frame visible until the physical workspace, focus, and
   # window state are back in place. The headless output is created only after
   # this cover starts, so it is not part of the frozen preview.
@@ -495,6 +638,10 @@ finish() {
 
   if [[ $CURSOR_OVERRIDE_ACTIVE == 1 && -n $ORIGINAL_NO_HW_CURSORS ]]; then
     set_no_hw_cursors "$ORIGINAL_NO_HW_CURSORS" || true
+  fi
+
+  if [[ $status == 0 && $SUCCESS == 1 ]]; then
+    publish_capture || status=1
   fi
 
   if [[ -n $RUNTIME_DIR && -d $RUNTIME_DIR ]]; then
@@ -691,6 +838,10 @@ ORIGINAL_WORKSPACE=$(jq -r '.workspace.name // ""' <<<"$ORIGINAL_WINDOW")
   fail "workspace names containing commas or newlines are not supported"
 
 ORIGINAL_MONITOR_ID=$(jq -r '.monitor' <<<"$ORIGINAL_WINDOW")
+ORIGINAL_PEERS=$(jq -c --arg address "$ORIGINAL_ADDRESS" --arg workspace "$ORIGINAL_WORKSPACE" \
+  --argjson monitor "$ORIGINAL_MONITOR_ID" '
+    [.[] | select(.address != $address and .workspace.name == $workspace and .monitor == $monitor) | .address]
+  ' <<<"$CLIENTS")
 MONITORS=$(hypr_json monitors all) || fail "could not query Hyprland outputs"
 SOURCE_MONITOR_JSON=$(jq -c --argjson id "$ORIGINAL_MONITOR_ID" \
   '.[] | select(.id == $id)' <<<"$MONITORS" | head -n1)
@@ -788,8 +939,9 @@ jq -n \
   --arg address "$ORIGINAL_ADDRESS" \
   --arg monitor "$ORIGINAL_MONITOR" \
   --arg workspace "$ORIGINAL_WORKSPACE" \
+  --argjson peers "$ORIGINAL_PEERS" \
   --argjson window "$ORIGINAL_WINDOW" \
-  '{temporaryOutput:$output,mode:$mode,selection:$selection,address:$address,monitor:$monitor,workspace:$workspace,window:$window}' \
+  '{temporaryOutput:$output,mode:$mode,selection:$selection,address:$address,peers:$peers,monitor:$monitor,workspace:$workspace,window:$window}' \
   >"$RUNTIME_DIR/state.json"
 
 log "raising selected window $ORIGINAL_ADDRESS for an unobstructed capture"
@@ -803,8 +955,7 @@ if [[ $HYPRLAND_LUA == 1 ]]; then
   configure_output "$OUTPUT_NAME" "$VIRTUAL_WIDTH" "$VIRTUAL_HEIGHT" "$SCALE" || \
     fail "could not register the headless output mode"
 fi
-"$HYPRCTL" output create headless "$OUTPUT_NAME" >/dev/null || fail "could not create the headless output"
-OUTPUT_CREATED=1
+create_capture_output || fail "could not create the headless output"
 
 if [[ $HYPRLAND_LUA == 0 ]]; then
   configure_output "$OUTPUT_NAME" "$VIRTUAL_WIDTH" "$VIRTUAL_HEIGHT" "$SCALE" || \
@@ -813,12 +964,8 @@ fi
 
 OUTPUT_READY=0
 for _ in {1..50}; do
-  HEADLESS_JSON=$(hypr_json monitors all | jq -c --arg name "$OUTPUT_NAME" \
-    '.[] | select(.name == $name)' | head -n1)
-  if [[ -n $HEADLESS_JSON && \
-        $(jq -r '.width' <<<"$HEADLESS_JSON") == "$VIRTUAL_WIDTH" && \
-        $(jq -r '.height' <<<"$HEADLESS_JSON") == "$VIRTUAL_HEIGHT" && \
-        $(jq -r '.scale' <<<"$HEADLESS_JSON") == "$SCALE" ]]; then
+  HEADLESS_JSON=$(capture_output)
+  if output_has_capture_mode "$HEADLESS_JSON"; then
     OUTPUT_READY=1
     break
   fi
@@ -849,6 +996,7 @@ done
 [[ $RESERVED_READY == 1 ]] || \
   fail "headless output reserved margins did not match the source ($HEADLESS_RESERVED != $SOURCE_RESERVED)"
 log "headless reserved margins matched source: $HEADLESS_RESERVED"
+output_has_capture_mode "$HEADLESS_JSON" || fail "the temporary output lost its requested high-DPI mode before the workspace move"
 
 log "moving workspace $ORIGINAL_WORKSPACE to $OUTPUT_NAME"
 WORKSPACE_MOVED=1
@@ -870,6 +1018,7 @@ done
 # output before freezing the capture coordinates. Sampling first and sleeping
 # afterward leaves a race where the window can move during the repaint delay.
 sleep "$SETTLE_DELAY"
+check_capture_target
 
 PREVIOUS_GEOMETRY=""
 STABLE_COUNT=0
@@ -908,6 +1057,7 @@ else
 fi
 
 hide_capture_cursor
+check_capture_target
 # A headless output may still hold the last frame containing a software cursor.
 # Finish one readback after hiding it, then request a fresh frame for the image.
 # Raw PPM to /dev/null avoids a second PNG encode or temporary image on disk.
@@ -920,28 +1070,8 @@ timeout --signal=TERM --kill-after=2s 30s \
   "$GRIM" -g "${CAPTURE_X},${CAPTURE_Y} ${CAPTURE_WIDTH}x${CAPTURE_HEIGHT}" \
   "$CAPTURE_FILE" || fail "grim could not capture the high-DPI selection"
 [[ -s $CAPTURE_FILE ]] || fail "grim produced an empty screenshot"
+check_capture_target
+check_capture_dimensions || fail "the screenshot did not have the requested high-DPI dimensions"
 restore_capture_cursor || fail "could not restore mouse pointer visibility"
-
-if [[ $DO_COPY == 1 ]]; then
-  # wl-copy stays alive to serve the Wayland clipboard. Close the capture-lock
-  # descriptor in that child so it cannot keep future captures locked out.
-  timeout --signal=TERM --kill-after=2s 15s \
-    "$WL_COPY" --type image/png 9>&- <"$CAPTURE_FILE" || \
-    fail "could not copy the screenshot to the clipboard"
-fi
-
-if [[ $DO_SAVE == 1 ]]; then
-  BASENAME="retina-screenshot-$(date +'%Y-%m-%d_%H-%M-%S')"
-  FINAL_PATH="$OUTPUT_DIR/$BASENAME.png"
-  SUFFIX=1
-  while [[ -e $FINAL_PATH ]]; do
-    FINAL_PATH="$OUTPUT_DIR/$BASENAME-$SUFFIX.png"
-    ((SUFFIX += 1))
-  done
-  mv -- "$CAPTURE_FILE" "$FINAL_PATH"
-  printf '%s\n' "$FINAL_PATH"
-else
-  printf '%s\n' "copied"
-fi
 
 SUCCESS=1

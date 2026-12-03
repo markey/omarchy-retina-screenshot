@@ -4,7 +4,7 @@
   <p><strong>Beautiful screenshots. Crisp text. Every detail.</strong></p>
 
   <p>
-    <a href="https://github.com/markey/omarchy-retina-screenshot/releases"><img src="https://img.shields.io/badge/version-1.1.9-f97360" alt="Version 1.1.9"></a>
+    <a href="https://github.com/markey/omarchy-retina-screenshot/releases"><img src="https://img.shields.io/badge/version-1.1.10-f97360" alt="Version 1.1.10"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f5b342" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/Omarchy-4.x-22272e" alt="Omarchy 4.x">
     <img src="https://img.shields.io/badge/Hyprland-0.55%2B-58e1ff" alt="Hyprland 0.55 or newer">
@@ -49,9 +49,6 @@ workspaces on older Hyprland versions remain unverified. The script uses
 Hyprland's Lua monitor/dispatcher API when available and retains a legacy
 dispatcher fallback for older configurations.
 
-**Omarchy 4.5 requires the user-config compatibility helper described below.**
-Installing the plugin alone does not enable that helper.
-
 The script detects the focused monitor's physical size and scale. For example,
 a 3440×1440 output at 1.25× has a 2752×1152 logical area, so v1 creates a
 5504×2304 output at scale 2. A 1920×1080 output at scale 1 creates the familiar
@@ -59,7 +56,8 @@ a 3440×1440 output at 1.25× has a 2752×1152 logical area, so v1 creates a
 
 ## Install
 
-From a published Git repository:
+The standard Omarchy plugin install is sufficient. No Hyprland configuration
+changes are required.
 
 ```bash
 omarchy plugin add https://github.com/markey/omarchy-retina-screenshot.git --enable --yes
@@ -87,49 +85,23 @@ as `Invalid workspace`; workspace `1` must be passed as `"1"`. Legacy non-Lua
 dispatchers retain their older selector syntax. Dispatcher errors are now
 reported instead of discarded. The mock suite runs both dispatcher paths.
 
-## Omarchy 4.5 workspace compatibility
+## Display interruptions
 
-Version 1.1.8 includes `compat/workspaces.lua`. Omarchy 4.5 assigns workspace
-blocks to monitors, including temporary outputs. If the last physical display
-disconnects, its occupied workspaces can be renumbered onto `FALLBACK`, then fail
-to regain their original numbers when empty persistent workspaces occupy those
-numbers. A config reload during capture can also adopt the captured workspace
-into the temporary output's block.
+A Hyprland configuration reload or a display change during capture can reset
+the temporary output's mode or change the workspace number. Retina Screenshot
+checks the output, window, and image dimensions before saving or copying. It
+reports an interrupted capture as a failure and returns the windows by tracking
+the selected window's address, even if Omarchy has changed the workspace number.
 
-After installing the plugin, add this **after** `require("default.hypr.omarchy")`
-in `~/.config/hypr/hyprland.lua`:
+If the source display stays disconnected or restoration cannot be verified,
+the plugin reports the failure and keeps the temporary output and its runtime
+`state.json`. Once the source display is available, use the recorded target
+window to identify its current workspace. Move the workspace back and verify
+that it arrived before removing `RETINA-SCREENSHOT` or starting another capture.
 
-```lua
-local retina_compat = os.getenv("HOME") .. "/.config/omarchy/plugins/mark.retina-screenshot/compat/workspaces.lua"
-local retina_file = io.open(retina_compat, "r")
-if retina_file then
-  retina_file:close()
-  dofile(retina_compat)
-end
-```
-
-Then run `hyprctl reload` and `hyprctl configerrors`. The optional-file check
-allows normal login if the plugin is subsequently removed. The helper is a
-user-owned workaround for Omarchy 4.5's internal `o.workspaces.reconcile` API,
-not an upstream extension API; future Omarchy versions may require adaptation.
-It is a no-op if that API is unavailable.
-
-The helper defers automatic workspace reconciliation while `FALLBACK` or
-`RETINA-SCREENSHOT` is present, or while no physical display remains. Normal
-reconciliation resumes on the next monitor/config event after temporary outputs
-are gone. It uses output lifetime rather than a process lock, so configuration
-reloads during capture remain covered. No packaged Omarchy files are modified.
-It prevents new renumbering; it does not rearrange already-displaced windows.
-
-Cleanup follows the selected window's address to its current workspace rather
-than assuming the original workspace number survived. If restoration fails,
-the capture reports failure and retains the temporary output and runtime
-`state.json` for recovery instead of destroying an output that may hold windows.
-In that case automatic reconciliation remains deferred until that output is
-removed. Once the physical display is available, use the recorded target window
-to identify its **current** workspace, move that whole workspace back, verify it
-arrived, and only then remove `RETINA-SCREENSHOT`. Do not start another capture
-until recovery is complete.
+Existing installations can keep loading `compat/workspaces.lua`. The optional
+helper remains available for users who already use it to defer Omarchy's
+workspace reconciliation during captures and last-display disconnects.
 
 ## Uninstall
 
@@ -264,7 +236,8 @@ lua tests/test-workspaces.lua
 The test harness mocks Hyprland and verifies renumbered-workspace restoration,
 interruption, failed restoration, region translation, selection of a
 window other than the focused one, frozen-cover ordering and cleanup,
-cancellation, successful cleanup, and cleanup after a forced `grim` failure.
+cancellation, rejected low-resolution frames, and cleanup after a forced
+`grim` failure.
 
 The Lua test runs the installed Omarchy workspace manager against an in-memory
 desktop, reproducing the fallback bug without the helper and preventing it with

@@ -141,6 +141,8 @@ if [[ ${1:-} == -j && ${2:-} == monitors ]]; then
   if ((created)); then
     output_name=$(cat "$state/output-name")
     headless_reserved='[0,26,0,0]'
+    scale=2
+    [[ ! -f $state/mode-lost ]] || scale=1
     if [[ ${MOCK_LATE_RESERVED:-0} == 1 && ! -f $state/reserved-seen ]]; then
       headless_reserved='[0,0,0,0]'
       : >"$state/reserved-seen"
@@ -148,7 +150,7 @@ if [[ ${1:-} == -j && ${2:-} == monitors ]]; then
       : >"$state/reserved-ready"
     fi
     cat <<JSON
-[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"name":"1"}},{"id":2,"name":"$output_name","width":3840,"height":2160,"x":1920,"y":0,"scale":2,"transform":0,"reserved":$headless_reserved,"activeWorkspace":{"name":"1"}}]
+[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"name":"1"}},{"id":2,"name":"$output_name","width":3840,"height":2160,"x":1920,"y":0,"scale":$scale,"transform":0,"reserved":$headless_reserved,"activeWorkspace":{"name":"1"}}]
 JSON
   else
     printf '[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"name":"1"}}]\n'
@@ -168,7 +170,7 @@ if [[ ${1:-} == -j && ${2:-} == clients ]]; then
 fi
 if [[ ${1:-} == -j && ${2:-} == workspaces ]]; then
   if ((moved)); then monitor=$(cat "$state/output-name"); id=2; else monitor=DP-1; id=1; fi
-  printf '[{"id":%s,"name":"%s","monitor":"%s","monitorID":%s}]\n' "$workspace" "$workspace" "$monitor" "$id"
+  printf '[{"id":%s,"name":"%s","monitor":"%s","monitorID":%s,"windows":2}]\n' "$workspace" "$workspace" "$monitor" "$id"
   exit 0
 fi
 exit 1
@@ -243,7 +245,19 @@ for arg in "$@"; do
 done
 ((has_output == 0 || has_geometry == 0)) || exit 2
 [[ ${MOCK_GRIM_FAIL:-0} == 0 ]] || exit 1
-printf 'PNG mock image' >"${@: -1}"
+[[ $1 != -t ]] || exit 0
+dimensions=${2##* }
+scale=2
+[[ ${MOCK_GRIM_WRONG_SIZE:-0} == 0 ]] || scale=1
+{
+  printf '\211PNG\r\n\032\n\000\000\000\015IHDR'
+  for dimension in "${dimensions%x*}" "${dimensions#*x}"; do
+    for shift in 24 16 8 0; do
+      printf "\\$(printf '%03o' "$((dimension * scale >> shift & 255))")"
+    done
+  done
+} >"${@: -1}"
+[[ ${MOCK_GRIM_MODE_LOST:-0} == 0 ]] || : >"$MOCK_STATE/mode-lost"
 MOCK
 
 cat >"$BIN/wl-copy" <<'MOCK'
@@ -360,13 +374,27 @@ grep -q 'picker-stdin /dev/null' "$STATE/log"
 
 # Cleanup must follow the target window when Omarchy renumbers the workspace.
 : >"$STATE/log"
-result=$(MOCK_RENUMBER=1 run_capture)
-[[ -f $result ]]
+if MOCK_RENUMBER=1 run_capture >/dev/null 2>&1; then
+  echo "expected renumbered capture to fail" >&2; exit 1
+fi
 grep -q 'moveworkspacetomonitor name:23 DP-1' "$STATE/log"
 ! grep -q 'moveworkspacetomonitor name:1 DP-1' "$STATE/log"
 grep -q 'workspace name:23' "$STATE/log"
 [[ ! -f $STATE/created && ! -f $STATE/moved ]]
 rm -f "$STATE/renumbered"
+
+# An interrupted or 1× frame must never reach the clipboard or screenshot directory.
+for fixture in MOCK_GRIM_WRONG_SIZE MOCK_GRIM_MODE_LOST; do
+  : >"$STATE/log"
+  before=$(find "$OUT" -maxdepth 1 -type f | wc -l)
+  if (export "$fixture=1"; run_capture >/dev/null 2>&1); then
+    echo "expected invalid high-DPI frame to fail ($fixture)" >&2; exit 1
+  fi
+  [[ $(find "$OUT" -maxdepth 1 -type f | wc -l) == "$before" ]]
+  ! grep -q '^wl-copy ' "$STATE/log"
+  [[ ! -f $STATE/created && ! -f $STATE/moved ]]
+  rm -f "$STATE/mode-lost"
+done
 
 # A failed capture still restores the current, renumbered workspace.
 : >"$STATE/log"
