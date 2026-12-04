@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.1.11"
+VERSION="1.1.12"
 SCALE=2
 SETTLE_DELAY="${RETINASHOT_SETTLE_DELAY:-1.0}"
 RESTORE_DELAY="${RETINASHOT_RESTORE_DELAY:-0.12}"
@@ -26,6 +26,14 @@ RESTORE_FAILED=0
 RESTORE_WORKSPACE=""
 RUNTIME_DIR=""
 CAPTURE_FILE=""
+CAPTURE_FD=""
+SAVE_TEMP=""
+PICKER_FD=""
+REPAINT_PID=""
+STARTING_CHILD=0
+FINISHING=0
+INTERRUPTED=0
+RESTORE_DEADLINE=0
 FINAL_PATH=""
 SUCCESS=0
 ERROR_MESSAGE=""
@@ -113,12 +121,22 @@ notify() {
   fi
 }
 
+hypr_call() {
+  local limit=5 remaining
+  if ((RESTORE_DEADLINE)); then
+    remaining=$((RESTORE_DEADLINE - SECONDS))
+    ((remaining > 0)) || return 124
+    ((remaining >= limit)) || limit=$remaining
+  fi
+  timeout --kill-after=1s "${limit}s" "$HYPRCTL" "$@"
+}
+
 hypr_json() {
-  "$HYPRCTL" -j "$@"
+  hypr_call -j "$@"
 }
 
 legacy_dispatch() {
-  "$HYPRCTL" dispatch "$1" "$2" >/dev/null
+  hypr_call dispatch "$1" "$2" >/dev/null
 }
 
 lua_quote() {
@@ -127,7 +145,7 @@ lua_quote() {
 
 lua_dispatch() {
   local response status
-  if response=$("$HYPRCTL" eval "hl.dispatch($1)" 2>&1); then
+  if response=$(hypr_call eval "hl.dispatch($1)" 2>&1); then
     return 0
   else
     status=$?
@@ -215,11 +233,11 @@ move_window() {
 configure_output() {
   local name=$1 width=$2 height=$3 scale=$4
   if [[ $HYPRLAND_LUA == 1 ]]; then
-    "$HYPRCTL" eval \
+    hypr_call eval \
       "hl.monitor({ output = $(lua_quote "$name"), mode = \"${width}x${height}@60\", position = \"auto\", scale = $scale })" \
       >/dev/null
   else
-    "$HYPRCTL" keyword monitor "$name,${width}x${height}@60,auto,$scale" >/dev/null
+    hypr_call keyword monitor "$name,${width}x${height}@60,auto,$scale" >/dev/null
   fi
 }
 
@@ -228,7 +246,7 @@ create_capture_output() {
   if [[ $HYPRLAND_LUA == 1 ]]; then
     # Omarchy can reclaim a workspace for an output with this name as soon as
     # it appears. Skip just this addition, leaving other monitor events alone.
-    "$HYPRCTL" eval "
+    hypr_call eval "
       local manager = o and o.workspaces
       if manager and type(manager.reconcile) == 'function' and not manager.retina_output_guard then
         local reconcile = manager.reconcile
@@ -243,12 +261,13 @@ create_capture_output() {
     " >/dev/null || return 1
   fi
 
-  "$HYPRCTL" output create headless "$OUTPUT_NAME" >/dev/null || status=$?
-  ((status != 0)) || OUTPUT_CREATED=1
+  # The compositor can create the output before the IPC call returns.
+  OUTPUT_CREATED=1
+  hypr_call output create headless "$OUTPUT_NAME" >/dev/null || status=$?
 
   if [[ $HYPRLAND_LUA == 1 ]]; then
     # Also disarm the guard if creation failed or Omarchy did not emit an event.
-    "$HYPRCTL" eval '
+    hypr_call eval '
       local manager = o and o.workspaces
       if manager and manager.retina_output_guard then
         manager.reconcile = manager.retina_output_guard
@@ -262,20 +281,20 @@ create_capture_output() {
 set_no_hw_cursors() {
   local value=$1
   if [[ $HYPRLAND_LUA == 1 ]]; then
-    "$HYPRCTL" eval "hl.config({ cursor = { no_hardware_cursors = $value } })" >/dev/null 2>&1 ||
-      "$HYPRCTL" keyword cursor:no_hardware_cursors "$value" >/dev/null 2>&1
+    hypr_call eval "hl.config({ cursor = { no_hardware_cursors = $value } })" >/dev/null 2>&1 ||
+      hypr_call keyword cursor:no_hardware_cursors "$value" >/dev/null 2>&1
   else
-    "$HYPRCTL" keyword cursor:no_hardware_cursors "$value" >/dev/null 2>&1
+    hypr_call keyword cursor:no_hardware_cursors "$value" >/dev/null 2>&1
   fi
 }
 
 set_cursor_invisible() {
   local value=$1
   if [[ $HYPRLAND_LUA == 1 ]]; then
-    "$HYPRCTL" eval "hl.config({ cursor = { invisible = $value } })" >/dev/null 2>&1 ||
-      "$HYPRCTL" keyword cursor:invisible "$value" >/dev/null 2>&1
+    hypr_call eval "hl.config({ cursor = { invisible = $value } })" >/dev/null 2>&1 ||
+      hypr_call keyword cursor:invisible "$value" >/dev/null 2>&1
   else
-    "$HYPRCTL" keyword cursor:invisible "$value" >/dev/null 2>&1
+    hypr_call keyword cursor:invisible "$value" >/dev/null 2>&1
   fi
 }
 
@@ -288,7 +307,7 @@ move_capture_pointer() {
 }
 
 hide_capture_cursor() {
-  ORIGINAL_CURSOR_INVISIBLE=$("$HYPRCTL" getoption cursor:invisible -j | jq -r \
+  ORIGINAL_CURSOR_INVISIBLE=$(hypr_call getoption cursor:invisible -j | jq -r \
     'if has("bool") then .bool elif has("int") then (.int != 0) else empty end') ||
     fail "could not read cursor visibility; refusing a capture that may include the pointer"
   case $ORIGINAL_CURSOR_INVISIBLE in
@@ -526,7 +545,8 @@ cleanup_layout() {
       return 0
     fi
     log "removing temporary output $OUTPUT_NAME"
-    if ! "$HYPRCTL" output remove "$OUTPUT_NAME" >/dev/null 2>&1 ||
+    if ! output=$(capture_output) ||
+      { [[ -n $output ]] && ! hypr_call output remove "$OUTPUT_NAME" >/dev/null 2>&1; } ||
       ! output=$(capture_output) || [[ -n $output ]]; then
       RESTORE_FAILED=1
       ERROR_MESSAGE="Could not remove temporary output $OUTPUT_NAME"
@@ -585,7 +605,10 @@ cleanup_layout() {
     # State queries can lead the compositor's visible frame. Hold the cover for
     # a short final grace period so output removal and workspace animation are
     # fully presented before revealing the desktop.
-    sleep "$RESTORE_DELAY"
+    local remaining=$((RESTORE_DEADLINE - SECONDS))
+    if ((remaining > 0)); then
+      timeout "${remaining}s" sleep "$RESTORE_DELAY" || true
+    fi
   fi
   set -e
 }
@@ -594,12 +617,13 @@ publish_capture() {
   if [[ $DO_COPY == 1 ]]; then
     # wl-copy stays alive to serve the Wayland clipboard.
     if ! timeout --signal=TERM --kill-after=2s 15s \
-      "$WL_COPY" --type image/png 9>&- <"$CAPTURE_FILE"; then
+      "$WL_COPY" --type image/png 9>&- <"$CAPTURE_FILE" {CAPTURE_FD}>&-; then
       ERROR_MESSAGE="Could not copy the screenshot to the clipboard"
       return 1
     fi
   fi
 
+  ((INTERRUPTED == 0)) || return 1
   if [[ $DO_SAVE == 1 ]]; then
     local basename suffix=1
     basename="retina-screenshot-$(date +'%Y-%m-%d_%H-%M-%S')"
@@ -608,20 +632,61 @@ publish_capture() {
       FINAL_PATH="$OUTPUT_DIR/$basename-$suffix.png"
       ((suffix += 1))
     done
-    if ! mv -- "$CAPTURE_FILE" "$FINAL_PATH"; then
+    if ! SAVE_TEMP=$(mktemp --tmpdir="$OUTPUT_DIR" .retina-screenshot.XXXXXXXX) ||
+      ! timeout --kill-after=1s 5s cp -- "$CAPTURE_FILE" "$SAVE_TEMP" ||
+      ((INTERRUPTED)) || ! mv -- "$SAVE_TEMP" "$FINAL_PATH"; then
       ERROR_MESSAGE="Could not save the screenshot"
       return 1
     fi
+    SAVE_TEMP=""
     printf '%s\n' "$FINAL_PATH"
   else
     printf '%s\n' "copied"
   fi
 }
 
+interrupt_capture() {
+  # Keep a later signal from re-entering cleanup. Children still have their
+  # ordinary signal dispositions because this is a caught trap, not SIG_IGN.
+  trap ':' INT TERM
+  INTERRUPTED=1
+  if ((!FINISHING)); then
+    # Let the caller record $! before cleanup needs to stop a new child.
+    ((STARTING_CHILD)) || exit 130
+    return
+  fi
+  if [[ -n $CAPTURE_FD ]]; then
+    exec {CAPTURE_FD}<&-
+    CAPTURE_FD=""
+  fi
+}
+
 finish() {
-  local status=$?
-  trap - EXIT INT TERM
+  FINISHING=1
+  local status=$1
+  trap - EXIT
+  if [[ -n $REPAINT_PID ]]; then
+    kill "$REPAINT_PID" 2>/dev/null || true
+  fi
   cleanup_picker
+  if [[ -n $PICKER_FD ]]; then
+    # A signal can arrive after the picker has handed off its frozen cover
+    # but before the main path has read the PID.
+    FREEZE_PID=$(sed -n '1p' "/proc/$$/fd/$PICKER_FD")
+    exec {PICKER_FD}<&-
+  fi
+  # The image and picker output already have no directory entries. Also
+  # remove any empty placeholder left by an interrupted setup.
+  if [[ -n $RUNTIME_DIR ]]; then
+    rm -f -- "$RUNTIME_DIR/capture.png" "$RUNTIME_DIR/selection" ||
+      printf 'retina-screenshot: could not remove temporary capture files from %s\n' "$RUNTIME_DIR" >&2
+  fi
+  if [[ -n $CAPTURE_FD && ( $status != 0 || $INTERRUPTED == 1 ) ]]; then
+    exec {CAPTURE_FD}<&-
+    CAPTURE_FD=""
+  fi
+
+  RESTORE_DEADLINE=$((SECONDS + 25))
   if ! restore_capture_cursor; then
     status=1
     ERROR_MESSAGE="Could not restore mouse pointer visibility"
@@ -640,22 +705,30 @@ finish() {
     set_no_hw_cursors "$ORIGINAL_NO_HW_CURSORS" || true
   fi
 
-  if [[ $status == 0 && $SUCCESS == 1 ]]; then
+  if [[ $status == 0 && $SUCCESS == 1 && $INTERRUPTED == 0 ]]; then
     publish_capture || status=1
+  fi
+  if [[ -n $CAPTURE_FD ]]; then
+    exec {CAPTURE_FD}<&-
+    CAPTURE_FD=""
+  fi
+  if [[ -n $SAVE_TEMP ]]; then
+    rm -f -- "$SAVE_TEMP"
+  fi
+  if ((INTERRUPTED)); then
+    status=130
+    ERROR_MESSAGE="Capture interrupted${ERROR_MESSAGE:+. $ERROR_MESSAGE}"
   fi
 
   if [[ -n $RUNTIME_DIR && -d $RUNTIME_DIR ]]; then
     if ((RESTORE_FAILED)); then
-      # Keep the recovery record without retaining the unpublished capture or picker output.
-      rm -f -- "$RUNTIME_DIR/capture.png" "$RUNTIME_DIR/selection" ||
-        printf 'retina-screenshot: could not remove temporary capture files from %s\n' "$RUNTIME_DIR" >&2
       printf 'retina-screenshot: %s; recovery state: %s/state.json\n' "$ERROR_MESSAGE" "$RUNTIME_DIR" >&2
     else
       rm -rf -- "$RUNTIME_DIR"
     fi
   fi
 
-  if [[ $CANCELLED == 1 ]]; then
+  if [[ $CANCELLED == 1 && $status == 0 ]]; then
     exit 0
   fi
 
@@ -676,8 +749,8 @@ finish() {
   exit "$status"
 }
 
-trap finish EXIT
-trap 'ERROR_MESSAGE=${ERROR_MESSAGE:-"Interrupted; restoring the desktop"}; exit 130' INT TERM
+trap 'finish "$?"' EXIT
+trap interrupt_capture INT TERM
 
 while (($#)); do
   case "$1" in
@@ -738,7 +811,7 @@ need "$PICKER"
 need timeout
 ((DO_COPY == 0)) || need "$WL_COPY"
 
-if "$HYPRCTL" eval 'return "retina-screenshot"' >/dev/null 2>&1; then
+if hypr_call eval 'return "retina-screenshot"' >/dev/null 2>&1; then
   HYPRLAND_LUA=1
 fi
 
@@ -752,19 +825,27 @@ INITIAL_FOCUSED_ADDRESS=$(jq -r '.address // ""' <<<"$INITIAL_FOCUSED_WINDOW")
 # Omarchy's stock screenshot path forces hardware cursors while its frozen
 # picker is active. Without this, software cursor mode can leave the normal
 # arrow baked into the freeze while slurp's live selection cursor is invisible.
-ORIGINAL_NO_HW_CURSORS=$("$HYPRCTL" getoption cursor:no_hardware_cursors -j 2>/dev/null |
+ORIGINAL_NO_HW_CURSORS=$(hypr_call getoption cursor:no_hardware_cursors -j 2>/dev/null |
   jq -r '.int // empty' 2>/dev/null || true)
-if [[ $ORIGINAL_NO_HW_CURSORS =~ ^[0-9]+$ ]] && set_no_hw_cursors 0; then
+if [[ $ORIGINAL_NO_HW_CURSORS =~ ^[0-9]+$ ]]; then
   CURSOR_OVERRIDE_ACTIVE=1
+  set_no_hw_cursors 0 || true
 fi
 
 PICKER_MODE="$CAPTURE_MODE"
 [[ $CAPTURE_MODE == window ]] && PICKER_MODE="windows"
 log "opening the $CAPTURE_MODE picker"
-PICKER_OUTPUT="$RUNTIME_DIR/selection"
+# Keep the picker data accessible by descriptor only, even while the helper
+# is running. An interrupted writer cannot recreate the path.
+exec {PICKER_FD}<>"$RUNTIME_DIR/selection"
+rm -- "$RUNTIME_DIR/selection"
+PICKER_OUTPUT="/proc/$$/fd/$PICKER_FD"
+STARTING_CHILD=1
 timeout --signal=TERM --kill-after=2s "${PICKER_TIMEOUT}s" \
-  "$PICKER" "$PICKER_MODE" --keep-freeze </dev/null 9>&- >"$PICKER_OUTPUT" &
+  "$PICKER" "$PICKER_MODE" --keep-freeze </dev/null 9>&- >&"$PICKER_FD" {PICKER_FD}>&- &
 PICKER_PID=$!
+STARTING_CHILD=0
+((INTERRUPTED == 0)) || exit 130
 if wait "$PICKER_PID"; then
   PICKER_STATUS=0
 else
@@ -784,6 +865,8 @@ fi
 [[ -n $FREEZE_PID ]] || fail "the picker did not provide a frozen-screen cover"
 kill -0 "$FREEZE_PID" 2>/dev/null || fail "the frozen-screen cover ended before capture"
 SELECTION=$(sed -n '2p' "$PICKER_OUTPUT")
+exec {PICKER_FD}<&-
+PICKER_FD=""
 [[ -n $SELECTION ]] || { CANCELLED=1; exit 0; }
 
 if [[ $SELECTION =~ ^(-?[0-9]+),(-?[0-9]+)[[:space:]]+([0-9]+)x([0-9]+)$ ]]; then
@@ -929,7 +1012,11 @@ if [[ $DO_SAVE == 1 ]]; then
   [[ -d $OUTPUT_DIR && -w $OUTPUT_DIR ]] || fail "screenshot directory is not writable: $OUTPUT_DIR"
 fi
 
-CAPTURE_FILE="$RUNTIME_DIR/capture.png"
+# Grim writes to the open file only. The image remains available for
+# validation and publication without a recoverable path on disk.
+exec {CAPTURE_FD}<>"$RUNTIME_DIR/capture.png"
+rm -- "$RUNTIME_DIR/capture.png"
+CAPTURE_FILE="/proc/$$/fd/$CAPTURE_FD"
 OUTPUT_NAME="RETINA-SCREENSHOT"
 if jq -e --arg name "$OUTPUT_NAME" '.[] | select(.name == $name)' <<<"$MONITORS" >/dev/null; then
   fail "reserved output $OUTPUT_NAME already exists; remove it before retrying"
@@ -1020,7 +1107,13 @@ done
 # Give the application and any layer-shell surfaces time to react to the new
 # output before freezing the capture coordinates. Sampling first and sleeping
 # afterward leaves a race where the window can move during the repaint delay.
-sleep "$SETTLE_DELAY"
+STARTING_CHILD=1
+sleep "$SETTLE_DELAY" 9>&- {CAPTURE_FD}>&- &
+REPAINT_PID=$!
+STARTING_CHILD=0
+((INTERRUPTED == 0)) || exit 130
+wait "$REPAINT_PID"
+REPAINT_PID=""
 check_capture_target
 
 PREVIOUS_GEOMETRY=""
@@ -1071,7 +1164,7 @@ timeout --signal=TERM --kill-after=2s 30s \
 log "capturing ${CAPTURE_X},${CAPTURE_Y} ${CAPTURE_WIDTH}x${CAPTURE_HEIGHT}"
 timeout --signal=TERM --kill-after=2s 30s \
   "$GRIM" -g "${CAPTURE_X},${CAPTURE_Y} ${CAPTURE_WIDTH}x${CAPTURE_HEIGHT}" \
-  "$CAPTURE_FILE" || fail "grim could not capture the high-DPI selection"
+  - >&"$CAPTURE_FD" {CAPTURE_FD}>&- || fail "grim could not capture the high-DPI selection"
 [[ -s $CAPTURE_FILE ]] || fail "grim produced an empty screenshot"
 check_capture_target
 check_capture_dimensions || fail "the screenshot did not have the requested high-DPI dimensions"

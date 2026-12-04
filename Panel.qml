@@ -39,7 +39,7 @@ Panel {
     resultText = "Preparing…"
     captureProducedOutput = false
     pendingCommand = [
-      "timeout", "--signal=TERM", "--kill-after=3s", "180s",
+      "timeout", "--foreground", "--signal=TERM", "--kill-after=75s", "180s",
       scriptPath,
       mode,
       "--scale", "2",

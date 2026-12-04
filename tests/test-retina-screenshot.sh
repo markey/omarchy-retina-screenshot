@@ -109,6 +109,18 @@ if [[ ${1:-} == dispatch ]]; then
       [[ ${MOCK_RENUMBER:-0} == 0 ]] || : >"$state/renumbered"
       rm -f "$state/late-shift"
     else
+      if [[ -n ${MOCK_RESTORE_DELAY:-} ]]; then
+        printf 'slow restoration started\n' >>"$log"
+        if [[ ${MOCK_SIGNAL_AT_RESTORE:-0} == 1 ]]; then
+          watchdog_pid=$(cat "$state/watchdog-pid")
+          kill -TERM "$watchdog_pid"
+          # A repeated TERM must also leave restoration running.
+          /usr/bin/sleep 0.1
+          kill -TERM "$watchdog_pid"
+        fi
+        /usr/bin/sleep "$MOCK_RESTORE_DELAY"
+        printf 'slow restoration completed\n' >>"$log"
+      fi
       [[ ${MOCK_RESTORE_FAIL:-0} == 0 ]] || exit 1
       if [[ -f ${MOCK_TEST_DIR:?}/freeze-pids ]]; then
         freeze_pid=$(tail -n1 "${MOCK_TEST_DIR:?}/freeze-pids")
@@ -246,6 +258,8 @@ done
 ((has_output == 0 || has_geometry == 0)) || exit 2
 [[ ${MOCK_GRIM_FAIL:-0} == 0 ]] || exit 1
 [[ $1 != -t ]] || exit 0
+[[ ${@: -1} == - ]] || exit 1
+[[ -z $(find "$XDG_RUNTIME_DIR" -name capture.png -o -name selection) ]]
 dimensions=${2##* }
 scale=2
 [[ ${MOCK_GRIM_WRONG_SIZE:-0} == 0 ]] || scale=1
@@ -256,7 +270,7 @@ scale=2
       printf "\\$(printf '%03o' "$((dimension * scale >> shift & 255))")"
     done
   done
-} >"${@: -1}"
+}
 [[ ${MOCK_GRIM_MODE_LOST:-0} == 0 ]] || : >"$MOCK_STATE/mode-lost"
 MOCK
 
@@ -277,6 +291,7 @@ MOCK
 
 chmod +x "$BIN"/* "$SCRIPT"
 
+WATCHDOG=()
 run_capture() {
   PATH="$BIN:$PATH" \
   MOCK_STATE="$STATE" \
@@ -288,7 +303,7 @@ run_capture() {
   RETINASHOT_GRIM_BIN="$BIN/grim" \
   RETINASHOT_WL_COPY_BIN="$BIN/wl-copy" \
   RETINASHOT_PICKER_BIN="$BIN/omarchy-capture-region" \
-    "$SCRIPT" --output-dir "$OUT" "$@"
+    "${WATCHDOG[@]}" "$SCRIPT" --output-dir "$OUT" "$@"
 }
 
 : >"$STATE/log"
@@ -439,6 +454,73 @@ for save_option in --save --no-save; do
   rm -f "$STATE/created" "$STATE/moved" "$STATE/output-name"
 done
 
+# Use the production QML watchdog arguments with short deadlines where needed.
+# Exercise expiry during repaint and TERM during EXIT restoration.
+cat >"$BIN/timeout" <<'MOCK'
+#!/usr/bin/env bash
+if [[ ${1:-} == --foreground ]]; then
+  printf '%s\n' "$$" >"$MOCK_STATE/watchdog-pid"
+fi
+exec /usr/bin/timeout "$@"
+MOCK
+chmod +x "$BIN/timeout"
+for launcher in Service.qml Panel.qml; do
+  mapfile -t WATCHDOG < <(grep '"timeout",' "$ROOT/$launcher" | grep -o '"[^"]*"' | tr -d '"')
+  [[ "${WATCHDOG[*]}" == 'timeout --foreground --signal=TERM --kill-after=75s 180s' ]]
+  : >"$STATE/log"
+  before=$(find "$OUT" -maxdepth 1 -type f | wc -l)
+  status=0
+  if [[ $launcher == Service.qml ]]; then
+    WATCHDOG[4]=2s
+    MOCK_RESTORE_DELAY=4 run_capture --delay 30 >/dev/null 2>&1 || status=$?
+  else
+    MOCK_RESTORE_DELAY=4 MOCK_SIGNAL_AT_RESTORE=1 MOCK_RESTORE_FAIL=1 \
+      run_capture --no-save >/dev/null 2>&1 || status=$?
+  fi
+  [[ $status == 124 || $status == 130 ]]
+  grep -q '^slow restoration completed$' "$STATE/log"
+  if grep -q '^wl-copy ' "$STATE/log"; then
+    echo "watchdog-interrupted capture reached the clipboard" >&2; exit 1
+  fi
+  [[ $(find "$OUT" -maxdepth 1 -type f | wc -l) == "$before" ]]
+  if [[ $launcher == Panel.qml ]]; then
+    grep -q '^grim -g ' "$STATE/log"
+    [[ -f $STATE/created && -f $STATE/moved ]]
+    recovery_dirs=("$TEST_DIR"/retina-screenshot.*/)
+    [[ ${#recovery_dirs[@]} == 1 ]]
+    [[ $(find "${recovery_dirs[0]}" -mindepth 1 -printf '%f\n') == state.json ]]
+    rm -rf -- "${recovery_dirs[0]}"
+    rm -f "$STATE/created" "$STATE/moved" "$STATE/output-name"
+  else
+    [[ ! -f $STATE/created && ! -f $STATE/moved ]]
+    [[ -z $(find "$TEST_DIR" -name state.json) ]]
+  fi
+  (
+    exec 8>"$TEST_DIR/retina-screenshot.lock"
+    flock -n 8
+  )
+done
+
+# Watchdog expiry while the picker is still writing must stop the picker
+# group and release the lock without leaving a selection file behind.
+WATCHDOG[4]=1s
+: >"$STATE/log"
+status=0
+MOCK_PICKER_HANG=1 run_capture >/dev/null 2>&1 || status=$?
+[[ $status == 124 ]]
+picker_pid=$(cat "$STATE/picker-pid")
+freeze_pid=$(tail -n1 "$TEST_DIR/freeze-pids")
+for pid in "$picker_pid" "$freeze_pid"; do
+  process_state=$(ps -o stat= -p "$pid" || true)
+  [[ -z $process_state || $process_state == Z* ]]
+done
+[[ -z $(find "$TEST_DIR" -type d -name 'retina-screenshot.*') ]]
+(
+  exec 8>"$TEST_DIR/retina-screenshot.lock"
+  flock -n 8
+)
+WATCHDOG=()
+
 # Successful capture hides the pointer before sampling and restores it afterward.
 : >"$STATE/log"
 result=$(run_capture)
@@ -471,4 +553,4 @@ fi
 [[ $(cat "$STATE/cursor-invisible") == false ]]
 [[ ! -f $STATE/created && ! -f $STATE/moved ]]
 
-printf 'ok: frozen cover, reserved margins, region, late geometry, selected-window, cancellation, bounded picker, lock, renumbering, failed restoration, cursor exclusion/restoration, and failure cleanup paths\n'
+printf 'ok: capture, picker, lock, cursor, restoration, and watchdog cleanup paths\n'
