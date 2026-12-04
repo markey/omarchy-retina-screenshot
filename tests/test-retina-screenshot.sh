@@ -159,6 +159,18 @@ if [[ ${1:-} == -j && ${2:-} == monitors ]]; then
     printf '[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"activeWorkspace":{"id":1,"name":"1"}},{"id":3,"name":"DP-2","width":1920,"height":1080,"x":950,"y":0,"scale":1,"activeWorkspace":{"id":4,"name":"4"}}]\n'
     exit 0
   fi
+  special='{"name":""}'
+  case ${MOCK_SELECTION_STATE:-} in
+    special-overlay|special-partial|special-clear) special='{"name":"special:test","id":-99}' ;;
+    special-after-picker)
+      [[ ! -f $state/picker-returned ]] || special='{"name":"special:test","id":-99}' ;;
+    special-after-create)
+      [[ $created == 0 ]] || special='{"name":"special:test","id":-99}' ;;
+  esac
+  if [[ ${MOCK_SELECTION_STATE:-} == special-other-output ]]; then
+    printf '[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"activeWorkspace":{"id":1,"name":"1"}},{"id":3,"name":"DP-2","width":1920,"height":1080,"x":1920,"y":0,"scale":1,"activeWorkspace":{"id":4,"name":"4"},"specialWorkspace":{"name":"special:test","id":-99}}]\n'
+    exit 0
+  fi
   if ((created)); then
     output_name=$(cat "$state/output-name")
     headless_reserved='[0,26,0,0]'
@@ -171,11 +183,9 @@ if [[ ${1:-} == -j && ${2:-} == monitors ]]; then
       : >"$state/reserved-ready"
     fi
     cat <<JSON
-[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"id":$source_workspace,"name":"$source_workspace"}},{"id":2,"name":"$output_name","width":3840,"height":2160,"x":1920,"y":0,"scale":$scale,"transform":0,"reserved":$headless_reserved,"activeWorkspace":{"id":11,"name":"11"}}]
+[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"id":$source_workspace,"name":"$source_workspace"},"specialWorkspace":$special},{"id":2,"name":"$output_name","width":3840,"height":2160,"x":1920,"y":0,"scale":$scale,"transform":0,"reserved":$headless_reserved,"activeWorkspace":{"id":11,"name":"11"}}]
 JSON
   else
-    special='{"name":""}'
-    [[ ${MOCK_SELECTION_STATE:-} != special-overlay ]] || special='{"name":"special:test","id":-99}'
     printf '[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"id":%s,"name":"%s"},"specialWorkspace":%s}]\n' "$source_workspace" "$source_workspace" "$special"
   fi
   exit 0
@@ -191,6 +201,8 @@ if [[ ${1:-} == -j && ${2:-} == clients ]]; then
   clients=$(printf '[{"address":"0xabc","mapped":true,"hidden":false,"at":[%s,50],"size":[800,600],"workspace":{"id":%s,"name":"%s"},"floating":false,"monitor":%s,"class":"focused-app","xwayland":false,"pinned":false,"fullscreen":0,"fullscreenClient":0,"focusHistoryID":0},{"address":"0xdef","mapped":true,"hidden":false,"at":[%s,%s],"size":[600,500],"workspace":{"id":%s,"name":"%s"},"floating":false,"monitor":%s,"class":"selected-app","xwayland":false,"pinned":false,"fullscreen":0,"fullscreenClient":0,"focusHistoryID":1}]\n' "$focused_x" "$workspace" "$workspace" "$monitor" "$target_x" "$target_y" "$workspace" "$workspace" "$monitor")
   jq -c --arg fixture "${MOCK_SELECTION_STATE:-}" '
     def alternate: .[1] | .address = "0xf00" | .focusHistoryID = 0;
+    def partial: alternate | .at = [1250,220] | .size = [200,150];
+    def scratchpad: partial | .workspace = {name:"special:test",id:-99};
     if $fixture == "inactive-overlap" then
       . + [(alternate | .workspace = {name:"2",id:2})]
     elif $fixture == "inactive-contained" then
@@ -201,7 +213,11 @@ if [[ ${1:-} == -j && ${2:-} == clients ]]; then
     elif $fixture == "unknown-output" then . + [(alternate | .monitor = 99)]
     elif $fixture == "conflicting-workspace" then . + [(alternate | .workspace.id = 2)]
     elif $fixture == "pinned-overlay" then . + [(alternate | .pinned = true)]
+    elif $fixture == "pinned-partial" then . + [(partial | .pinned = true)]
     elif $fixture == "special-overlay" then . + [(alternate | .workspace = {name:"special:test",id:-99})]
+    elif $fixture == "special-clear" then . + [(scratchpad | .at = [1600,220])]
+    elif $fixture == "special-other-output" then . + [(scratchpad | .monitor = 3)]
+    elif $fixture | startswith("special-") then . + [scratchpad]
     elif $fixture == "wrong-monitor" then . + [(alternate | .monitor = 3)]
     elif $fixture == "second-monitor" then
       .[1] |= (.monitor = 3 | .workspace = {name:"4",id:4})
@@ -373,14 +389,15 @@ grep -q 'grim -g 2920,100 600x500' "$STATE/log"
 # The picker only identifies a rectangle. Resolve its owner against the
 # active workspace of each monitor, in both selection modes.
 for mode in --region --window; do
-  for fixture in inactive-overlap wrong-monitor second-monitor; do
+  for fixture in inactive-overlap wrong-monitor second-monitor special-inactive special-clear special-other-output; do
     expected_monitor=DP-1
     [[ $fixture != second-monitor ]] || expected_monitor=DP-2
     result=$(MOCK_SELECTION_STATE=$fixture run_capture "$mode" --diagnose)
     jq -e --arg monitor "$expected_monitor" '.window == "0xdef" and .monitor == $monitor' \
       <<<"$result" >/dev/null
   done
-  for fixture in inactive-only ambiguous unknown-output conflicting-workspace pinned-overlay special-overlay switched switched-after-create; do
+  for fixture in inactive-only ambiguous unknown-output conflicting-workspace pinned-overlay pinned-partial \
+    special-overlay special-partial special-after-picker special-after-create switched switched-after-create; do
     : >"$STATE/log"
     rm -f "$STATE/picker-returned"
     if MOCK_SELECTION_STATE=$fixture run_capture "$mode" >/dev/null 2>&1; then
@@ -388,6 +405,9 @@ for mode in --region --window; do
     fi
     if grep -Eq 'moveworkspacetomonitor .*RETINA-|^grim |^wl-copy ' "$STATE/log"; then
       echo "invalid selection reached capture ($mode, $fixture)" >&2; exit 1
+    fi
+    if [[ $fixture != *after-create ]] && grep -q 'focuswindow address:0xdef' "$STATE/log"; then
+      echo "invalid selection raised the target ($mode, $fixture)" >&2; exit 1
     fi
     [[ ! -f $STATE/created && ! -f $STATE/moved ]]
   done

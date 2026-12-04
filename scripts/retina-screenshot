@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.1.13"
+VERSION="1.1.14"
 SCALE=2
 SETTLE_DELAY="${RETINASHOT_SETTLE_DELAY:-1.0}"
 RESTORE_DELAY="${RETINASHOT_RESTORE_DELAY:-0.12}"
@@ -23,6 +23,7 @@ PICKER="${RETINASHOT_PICKER_BIN:-omarchy-capture-region}"
 OUTPUT_NAME=""
 OUTPUT_CREATED=0
 WORKSPACE_MOVED=0
+TARGET_FOCUS_ATTEMPTED=0
 RESTORE_FAILED=0
 RESTORE_WORKSPACE=""
 RUNTIME_DIR=""
@@ -354,21 +355,30 @@ selected_window() {
   jq -ce --arg mode "$CAPTURE_MODE" --argjson monitors "$2" \
     --argjson x "$SELECTION_X" --argjson y "$SELECTION_Y" \
     --argjson w "$SELECTION_WIDTH" --argjson h "$SELECTION_HEIGHT" '
+      def window_geometry:
+        ([.at[0], .at[1], .size[0], .size[1]] | all(type == "number")) and
+        .size[0] > 0 and .size[1] > 0;
       def matches_geometry:
-        (.at[0] | type) == "number" and (.at[1] | type) == "number" and
-        (.size[0] | type) == "number" and (.size[1] | type) == "number" and
         if $mode == "window" then .at == [$x,$y] and .size == [$w,$h]
         else .at[0] <= $x and .at[1] <= $y and
           ($x + $w) <= (.at[0] + .size[0]) and ($y + $h) <= (.at[1] + .size[1])
         end;
+      def intersects($left; $top; $right; $bottom):
+        $left < ($x + $w) and $top < ($y + $h) and $right > $x and $bottom > $y;
+      def special_window:
+        (.workspace.name // "" | startswith("special:")) or .workspace.type == "special";
       def enabled_output: .disabled != true and .dpmsStatus != false and (.mirrorOf // "none") == "none";
-      def contains_selection:
+      def output_bounds:
         if ([.x, .y, .width, .height, .scale] | all(type == "number")) and .scale > 0 then
           ((.transform // 0) % 2 == 1) as $rotated |
           (if $rotated then .height else .width end) / .scale as $width |
           (if $rotated then .width else .height end) / .scale as $height |
-          .x <= $x and .y <= $y and ($x + $w) <= (.x + $width) and ($y + $h) <= (.y + $height)
+          [.x, .y, .x + $width, .y + $height]
         else error("invalid output geometry") end;
+      def contains_selection:
+        output_bounds | .[0] <= $x and .[1] <= $y and .[2] >= ($x + $w) and .[3] >= ($y + $h);
+      def output_intersects:
+        output_bounds | intersects(.[0]; .[1]; .[2]; .[3]);
       def same_workspace($a; $b):
         if ($a.name | type) != "string" or ($b.name | type) != "string" or
            $a.name == "" or $b.name == "" then error("missing workspace identity")
@@ -376,20 +386,27 @@ selected_window() {
         elif ($a.id | type) != "number" or ($b.id | type) != "number" or
              (($a.id == $b.id) != ($a.name == $b.name)) then error("inconsistent workspace identity")
         else $a.id == $b.id end;
-      [ .[] | select(.mapped == true and .hidden != true and matches_geometry) as $window |
+      # Foreground windows can obscure the selection without containing it
+      # or having the exact rectangle returned by the window picker.
+      [ .[] | select(.mapped == true and .hidden != true) |
+        select(if .pinned or special_window then
+          (window_geometry | not) or intersects(.at[0]; .at[1]; .at[0] + .size[0]; .at[1] + .size[1])
+        else window_geometry and matches_geometry end) as $window |
         [$monitors[] | select(.id == $window.monitor)] as $owners |
         if ($owners | length) != 1 or ($owners[0].name | type) != "string" then
           error("missing or ambiguous window output")
         else $owners[0] end |
         select(enabled_output) as $owner |
-        if $window.pinned then error("pinned windows are not supported safely")
-        elif ($window.workspace.name // "" | startswith("special:")) or
-             $window.workspace.type == "special" then
-          if ($owner.specialWorkspace.name | type) != "string" then
+        if $window.pinned then
+          if ($owner | output_intersects) then error("selection overlaps a pinned window")
+          else empty end
+        elif ($window | special_window) then
+          if ($owner | output_intersects | not) then empty
+          elif ($owner.specialWorkspace.name | type) != "string" then
             error("missing special workspace state")
           elif $owner.specialWorkspace.name == "" then empty
           elif same_workspace($window.workspace; $owner.specialWorkspace) then
-            error("special workspaces are not supported safely")
+            error("selection overlaps a visible special workspace window")
           else empty end
         elif same_workspace($window.workspace; $owner.activeWorkspace) then
           if any($monitors[]; .id != $owner.id and enabled_output and
@@ -636,11 +653,15 @@ cleanup_layout() {
     fi
   fi
 
-  [[ -n $ORIGINAL_ADDRESS ]] && restore_window_details
-  if [[ -n $INITIAL_FOCUSED_ADDRESS ]]; then
-    focus_window "$INITIAL_FOCUSED_ADDRESS" || true
-  elif [[ -n $ORIGINAL_ADDRESS ]]; then
-    focus_window "$ORIGINAL_ADDRESS" || true
+  if ((WORKSPACE_MOVED)); then
+    restore_window_details
+  fi
+  if ((TARGET_FOCUS_ATTEMPTED)); then
+    if [[ -n $INITIAL_FOCUSED_ADDRESS ]]; then
+      focus_window "$INITIAL_FOCUSED_ADDRESS" || true
+    else
+      focus_window "$ORIGINAL_ADDRESS" || true
+    fi
   fi
 
   if [[ $layout_changed == 1 && -n $ORIGINAL_ADDRESS && -n $ORIGINAL_MONITOR_ID ]]; then
@@ -1103,6 +1124,7 @@ jq -n \
 
 check_selected_window || fail "the selected window is no longer visible"
 log "raising selected window $ORIGINAL_ADDRESS for an unobstructed capture"
+TARGET_FOCUS_ATTEMPTED=1
 focus_window "$ORIGINAL_ADDRESS" || fail "could not focus the selected window"
 
 log "creating $OUTPUT_NAME at ${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT}, scale $SCALE"

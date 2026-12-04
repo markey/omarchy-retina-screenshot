@@ -4,7 +4,7 @@
   <p><strong>Beautiful screenshots. Crisp text. Every detail.</strong></p>
 
   <p>
-    <a href="https://github.com/markey/omarchy-retina-screenshot/releases"><img src="https://img.shields.io/badge/version-1.1.13-f97360" alt="Version 1.1.13"></a>
+    <a href="https://github.com/markey/omarchy-retina-screenshot/releases"><img src="https://img.shields.io/badge/version-1.1.14-f97360" alt="Version 1.1.14"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f5b342" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/Omarchy-4.x-22272e" alt="Omarchy 4.x">
     <img src="https://img.shields.io/badge/Hyprland-0.55%2B-58e1ff" alt="Hyprland 0.55 or newer">
@@ -192,8 +192,10 @@ the desktop. The picker output and unpublished PNG have no file paths while
 their writers are running. Cancellation and signals terminate the picker
 process group before restoring cursor and desktop state.
 
-Pinned windows and special workspaces are rejected in v1 because moving them
+Pinned windows and special workspaces are rejected because moving them
 safely without changing unrelated desktop state is not guaranteed.
+Capture also stops if a visible pinned window or scratchpad overlaps the
+selection.
 
 ## Cursor-free screenshots
 
