@@ -5,7 +5,7 @@
   "version": "1.1.11",
   "author": "Mark",
   "license": "MIT",
-  "description": "Make small text easier to read when you zoom in. Retina Screenshot asks supported apps to redraw at 2× scale for finer detail on standard displays. Pick a window or region from the Omarchy bar, then copy or save it.",
+  "description": "Beautiful, crisp screenshots at up to twice the resolution of a standard capture. Pick a window or region, then copy or save.",
   "kinds": [
     "service",
     "bar-widget"
