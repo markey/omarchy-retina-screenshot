@@ -5,7 +5,7 @@
   "version": "1.1.11",
   "author": "Mark",
   "license": "MIT",
-  "description": "Beautiful, crisp screenshots at up to twice the resolution of a standard capture. Pick a window or region, then copy or save.",
+  "description": "Beautiful, crisp screenshots at up to twice the resolution of a standard capture. Pick a window or region, then copy or save. Never worry about blurry screenshots again!",
   "kinds": [
     "service",
     "bar-widget"
