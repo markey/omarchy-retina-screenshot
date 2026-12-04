@@ -16,13 +16,13 @@ Panel {
   readonly property var barIdentity: hostWidget || root
   property string resultText: ""
   property bool captureProducedOutput: false
-  property var pendingCommand: []
+  property string pendingMode: ""
   readonly property bool captureBusy: captureDelay.running || captureProcess.running
 
   readonly property string scriptPath: decodeURIComponent(
     String(Qt.resolvedUrl("scripts/retina-screenshot")).replace(/^file:\/\//, ""))
-  readonly property bool copyEnabled: setting("copyToClipboard", true) === true
-  readonly property bool saveEnabled: setting("saveScreenshot", true) === true
+  readonly property bool copyEnabled: settings.copyToClipboard === undefined || settings.copyToClipboard === true
+  readonly property bool saveEnabled: settings.saveScreenshot === undefined || settings.saveScreenshot === true
 
   function persistSetting(name, value) {
     var entry = { id: root.moduleName }
@@ -38,14 +38,7 @@ Panel {
     if (root.captureBusy || (!copyEnabled && !saveEnabled)) return
     resultText = "Preparing…"
     captureProducedOutput = false
-    pendingCommand = [
-      "timeout", "--foreground", "--signal=TERM", "--kill-after=75s", "180s",
-      scriptPath,
-      mode,
-      "--scale", "2",
-      copyEnabled ? "--copy" : "--no-copy",
-      saveEnabled ? "--save" : "--no-save"
-    ]
+    pendingMode = mode
     root.close()
     captureDelay.restart()
   }
@@ -70,7 +63,7 @@ Panel {
     }
     onExited: function(exitCode) {
       if (exitCode === 0 && !root.captureProducedOutput) root.resultText = "Cancelled"
-      else if (exitCode === 0) root.resultText = root.saveEnabled ? "Saved" : "Copied"
+      else if (exitCode === 0) root.resultText = root.resultText === "copied" ? "Copied" : "Saved"
       else root.resultText = "Capture failed — see notification"
     }
   }
@@ -80,7 +73,14 @@ Panel {
     interval: 250
     repeat: false
     onTriggered: {
-      captureProcess.command = root.pendingCommand
+      if (!root.copyEnabled && !root.saveEnabled) {
+        root.resultText = "Choose where to send the screenshot"
+        return
+      }
+      captureProcess.command = [
+        "timeout", "--foreground", "--signal=TERM", "--kill-after=75s", "180s",
+        root.scriptPath, root.pendingMode, "--scale", "2", "--omarchy-settings"
+      ]
       captureProcess.running = true
       root.resultText = "Capturing…"
     }

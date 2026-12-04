@@ -2,13 +2,14 @@
 
 set -Eeuo pipefail
 
-VERSION="1.1.12"
+VERSION="1.1.13"
 SCALE=2
 SETTLE_DELAY="${RETINASHOT_SETTLE_DELAY:-1.0}"
 RESTORE_DELAY="${RETINASHOT_RESTORE_DELAY:-0.12}"
 PICKER_TIMEOUT="${RETINASHOT_PICKER_TIMEOUT:-60}"
 DO_COPY=1
 DO_SAVE=1
+USE_OMARCHY_SETTINGS=0
 OUTPUT_DIR=""
 DIAGNOSE=0
 DEBUG="${RETINASHOT_DEBUG:-0}"
@@ -347,6 +348,73 @@ restore_capture_cursor() {
 client_json() {
   hypr_json clients | jq -c --arg address "$ORIGINAL_ADDRESS" \
     '.[] | select(.address == $address)' | head -n1
+}
+
+selected_window() {
+  jq -ce --arg mode "$CAPTURE_MODE" --argjson monitors "$2" \
+    --argjson x "$SELECTION_X" --argjson y "$SELECTION_Y" \
+    --argjson w "$SELECTION_WIDTH" --argjson h "$SELECTION_HEIGHT" '
+      def matches_geometry:
+        (.at[0] | type) == "number" and (.at[1] | type) == "number" and
+        (.size[0] | type) == "number" and (.size[1] | type) == "number" and
+        if $mode == "window" then .at == [$x,$y] and .size == [$w,$h]
+        else .at[0] <= $x and .at[1] <= $y and
+          ($x + $w) <= (.at[0] + .size[0]) and ($y + $h) <= (.at[1] + .size[1])
+        end;
+      def enabled_output: .disabled != true and .dpmsStatus != false and (.mirrorOf // "none") == "none";
+      def contains_selection:
+        if ([.x, .y, .width, .height, .scale] | all(type == "number")) and .scale > 0 then
+          ((.transform // 0) % 2 == 1) as $rotated |
+          (if $rotated then .height else .width end) / .scale as $width |
+          (if $rotated then .width else .height end) / .scale as $height |
+          .x <= $x and .y <= $y and ($x + $w) <= (.x + $width) and ($y + $h) <= (.y + $height)
+        else error("invalid output geometry") end;
+      def same_workspace($a; $b):
+        if ($a.name | type) != "string" or ($b.name | type) != "string" or
+           $a.name == "" or $b.name == "" then error("missing workspace identity")
+        elif $a.id == null and $b.id == null then $a.name == $b.name
+        elif ($a.id | type) != "number" or ($b.id | type) != "number" or
+             (($a.id == $b.id) != ($a.name == $b.name)) then error("inconsistent workspace identity")
+        else $a.id == $b.id end;
+      [ .[] | select(.mapped == true and .hidden != true and matches_geometry) as $window |
+        [$monitors[] | select(.id == $window.monitor)] as $owners |
+        if ($owners | length) != 1 or ($owners[0].name | type) != "string" then
+          error("missing or ambiguous window output")
+        else $owners[0] end |
+        select(enabled_output) as $owner |
+        if $window.pinned then error("pinned windows are not supported safely")
+        elif ($window.workspace.name // "" | startswith("special:")) or
+             $window.workspace.type == "special" then
+          if ($owner.specialWorkspace.name | type) != "string" then
+            error("missing special workspace state")
+          elif $owner.specialWorkspace.name == "" then empty
+          elif same_workspace($window.workspace; $owner.specialWorkspace) then
+            error("special workspaces are not supported safely")
+          else empty end
+        elif same_workspace($window.workspace; $owner.activeWorkspace) then
+          if any($monitors[]; .id != $owner.id and enabled_output and
+            (.activeWorkspace.name == $window.workspace.name or
+            ($window.workspace.id != null and .activeWorkspace.id == $window.workspace.id))) then
+            error("workspace reported active on multiple outputs")
+          elif ($owner | contains_selection) then $window
+          else error("selected area is outside the window output") end
+        else empty end
+      ] | if length == 1 then .[0] else
+        error("select an area that identifies exactly one visible window")
+      end
+    ' <<<"$1"
+}
+
+check_selected_window() {
+  local current monitors clients
+  clients=$(hypr_json clients) && monitors=$(hypr_json monitors all) &&
+    current=$(selected_window "$clients" "$monitors") || return 1
+  jq -e --argjson original "$ORIGINAL_WINDOW" --arg monitor "$ORIGINAL_MONITOR" \
+    --argjson monitors "$monitors" '
+      def identity: [.address, .monitor, .workspace.name, .workspace.id, .at, .size];
+      . as $window | identity == ($original | identity) and
+        any($monitors[]; .id == $window.monitor and .name == $monitor)
+    ' <<<"$current" >/dev/null
 }
 
 recovery_client_json() {
@@ -770,6 +838,7 @@ while (($#)); do
     --no-copy) DO_COPY=0 ;;
     --save) DO_SAVE=1 ;;
     --no-save) DO_SAVE=0 ;;
+    --omarchy-settings) USE_OMARCHY_SETTINGS=1 ;;
     --output-dir)
       (($# >= 2)) || fail "--output-dir requires a value"
       OUTPUT_DIR=$2
@@ -802,11 +871,28 @@ done
   fail "RETINASHOT_PICKER_TIMEOUT must be a positive number"
 jq -ne --arg value "$PICKER_TIMEOUT" '$value | tonumber > 0' >/dev/null || \
   fail "RETINASHOT_PICKER_TIMEOUT must be greater than zero"
+need jq
+if ((USE_OMARCHY_SETTINGS)); then
+  # Omarchy persists this single-instance widget's settings inline in its
+  # bar layout. Read them for each launch, before opening the picker.
+  destinations=$(jq -ers '
+    def enabled($key): if has($key) then .[$key] == true else true end;
+    select(length == 1) | .[0] | select(.version == 1 and (.bar.layout | type) == "object")
+    | [.bar.layout | (["left","centerBegin","center","centerEnd","right","tray"][]) as $section |
+       .[$section] | select(type == "array") | .[] |
+       if . == "mark.retina-screenshot" then {}
+       elif type == "object" and .id == "mark.retina-screenshot" then . else empty end]
+    | select(length == 1) | .[0] |
+      [enabled("copyToClipboard"), enabled("saveScreenshot")] |
+      map(if . then 1 else 0 end) | @tsv
+  ' "$HOME/.config/omarchy/shell.json" 2>/dev/null) ||
+    fail "could not read Retina Screenshot destinations from the Omarchy bar settings"
+  read -r DO_COPY DO_SAVE <<<"$destinations"
+fi
 ((DO_COPY == 1 || DO_SAVE == 1)) || fail "nothing to do: both saving and copying are disabled"
 
 need "$HYPRCTL"
 need "$GRIM"
-need jq
 need "$PICKER"
 need timeout
 ((DO_COPY == 0)) || need "$WL_COPY"
@@ -832,6 +918,10 @@ if [[ $ORIGINAL_NO_HW_CURSORS =~ ^[0-9]+$ ]]; then
   set_no_hw_cursors 0 || true
 fi
 
+# Match the geometry against what was visible before the picker froze the
+# desktop, then check it again against the current compositor state.
+PICKER_CLIENTS=$(hypr_json clients) || fail "could not query Hyprland windows"
+PICKER_MONITORS=$(hypr_json monitors all) || fail "could not query Hyprland outputs"
 PICKER_MODE="$CAPTURE_MODE"
 [[ $CAPTURE_MODE == window ]] && PICKER_MODE="windows"
 log "opening the $CAPTURE_MODE picker"
@@ -879,37 +969,9 @@ else
 fi
 ((SELECTION_WIDTH > 0 && SELECTION_HEIGHT > 0)) || fail "the selected area is empty"
 
-CLIENTS=$(hypr_json clients) || fail "could not query Hyprland windows"
-if [[ $CAPTURE_MODE == region ]]; then
-  ORIGINAL_WINDOW=$(jq -c \
-    --argjson x "$SELECTION_X" --argjson y "$SELECTION_Y" \
-    --argjson w "$SELECTION_WIDTH" --argjson h "$SELECTION_HEIGHT" '
-      [.[] | select(
-        .mapped == true and .hidden != true and
-        $x >= .at[0] and $y >= .at[1] and
-        ($x + $w) <= (.at[0] + .size[0]) and
-        ($y + $h) <= (.at[1] + .size[1])
-      )]
-      | sort_by((.size[0] * .size[1]), (.focusHistoryID // 999999))
-      | .[0] // empty
-    ' <<<"$CLIENTS")
-  [[ -n $ORIGINAL_WINDOW ]] || \
-    fail "select a region entirely inside one visible window"
-else
-  ORIGINAL_WINDOW=$(jq -c \
-    --argjson x "$SELECTION_X" --argjson y "$SELECTION_Y" \
-    --argjson w "$SELECTION_WIDTH" --argjson h "$SELECTION_HEIGHT" '
-      [.[] | select(
-        .mapped == true and .hidden != true and
-        .at[0] == $x and .at[1] == $y and
-        .size[0] == $w and .size[1] == $h
-      )]
-      | sort_by(.focusHistoryID // 999999)
-      | .[0] // empty
-    ' <<<"$CLIENTS")
-  [[ -n $ORIGINAL_WINDOW ]] || \
-    fail "select a highlighted window rather than the monitor background"
-fi
+ORIGINAL_WINDOW=$(selected_window "$PICKER_CLIENTS" "$PICKER_MONITORS") ||
+  fail "could not identify one visible window from the selection"
+unset PICKER_CLIENTS
 
 ORIGINAL_ADDRESS=$(jq -r '.address // ""' <<<"$ORIGINAL_WINDOW")
 [[ -n $ORIGINAL_ADDRESS && $ORIGINAL_ADDRESS != 0x0 ]] || fail "could not identify the selected window"
@@ -924,6 +986,7 @@ ORIGINAL_WORKSPACE=$(jq -r '.workspace.name // ""' <<<"$ORIGINAL_WINDOW")
   fail "workspace names containing commas or newlines are not supported"
 
 ORIGINAL_MONITOR_ID=$(jq -r '.monitor' <<<"$ORIGINAL_WINDOW")
+CLIENTS=$(hypr_json clients) || fail "could not query Hyprland windows"
 ORIGINAL_PEERS=$(jq -c --arg address "$ORIGINAL_ADDRESS" --arg workspace "$ORIGINAL_WORKSPACE" \
   --argjson monitor "$ORIGINAL_MONITOR_ID" '
     [.[] | select(.address != $address and .workspace.name == $workspace and .monitor == $monitor) | .address]
@@ -933,6 +996,10 @@ SOURCE_MONITOR_JSON=$(jq -c --argjson id "$ORIGINAL_MONITOR_ID" \
   '.[] | select(.id == $id)' <<<"$MONITORS" | head -n1)
 [[ -n $SOURCE_MONITOR_JSON ]] || fail "could not find the focused window's monitor"
 ORIGINAL_MONITOR=$(jq -r '.name' <<<"$SOURCE_MONITOR_JSON")
+if ! jq -e --argjson id "$ORIGINAL_MONITOR_ID" --arg name "$ORIGINAL_MONITOR"   'any(.[]; .id == $id and .name == $name)' <<<"$PICKER_MONITORS" >/dev/null; then
+  fail "the selected output changed during selection"
+fi
+check_selected_window || fail "the selected window changed during selection"
 ORIGINAL_CURSOR_POSITION=$(hypr_json cursorpos) || fail "could not read the mouse pointer position"
 jq -e '.x | numbers' <<<"$ORIGINAL_CURSOR_POSITION" >/dev/null &&
   jq -e '.y | numbers' <<<"$ORIGINAL_CURSOR_POSITION" >/dev/null || fail "invalid mouse pointer position"
@@ -1034,6 +1101,7 @@ jq -n \
   '{temporaryOutput:$output,mode:$mode,selection:$selection,address:$address,peers:$peers,monitor:$monitor,workspace:$workspace,window:$window}' \
   >"$RUNTIME_DIR/state.json"
 
+check_selected_window || fail "the selected window is no longer visible"
 log "raising selected window $ORIGINAL_ADDRESS for an unobstructed capture"
 focus_window "$ORIGINAL_ADDRESS" || fail "could not focus the selected window"
 
@@ -1088,6 +1156,7 @@ done
 log "headless reserved margins matched source: $HEADLESS_RESERVED"
 output_has_capture_mode "$HEADLESS_JSON" || fail "the temporary output lost its requested high-DPI mode before the workspace move"
 
+check_selected_window || fail "the selected window changed before the workspace move"
 log "moving workspace $ORIGINAL_WORKSPACE to $OUTPUT_NAME"
 WORKSPACE_MOVED=1
 move_workspace_to_monitor "$ORIGINAL_WORKSPACE" "$OUTPUT_NAME" || \

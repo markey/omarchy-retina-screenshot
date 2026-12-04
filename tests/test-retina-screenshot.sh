@@ -150,6 +150,15 @@ if [[ ${1:-} == getoption && ${2:-} == cursor:no_hardware_cursors ]]; then
   exit 0
 fi
 if [[ ${1:-} == -j && ${2:-} == monitors ]]; then
+  source_workspace=1
+  if [[ ( ${MOCK_SELECTION_STATE:-} == switched && -f $state/picker-returned ) ||
+        ( ${MOCK_SELECTION_STATE:-} == switched-after-create && $created == 1 ) ]]; then
+    source_workspace=2
+  fi
+  if [[ ${MOCK_SELECTION_STATE:-} == wrong-monitor || ${MOCK_SELECTION_STATE:-} == second-monitor ]]; then
+    printf '[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"activeWorkspace":{"id":1,"name":"1"}},{"id":3,"name":"DP-2","width":1920,"height":1080,"x":950,"y":0,"scale":1,"activeWorkspace":{"id":4,"name":"4"}}]\n'
+    exit 0
+  fi
   if ((created)); then
     output_name=$(cat "$state/output-name")
     headless_reserved='[0,26,0,0]'
@@ -162,10 +171,12 @@ if [[ ${1:-} == -j && ${2:-} == monitors ]]; then
       : >"$state/reserved-ready"
     fi
     cat <<JSON
-[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"name":"1"}},{"id":2,"name":"$output_name","width":3840,"height":2160,"x":1920,"y":0,"scale":$scale,"transform":0,"reserved":$headless_reserved,"activeWorkspace":{"name":"1"}}]
+[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"id":$source_workspace,"name":"$source_workspace"}},{"id":2,"name":"$output_name","width":3840,"height":2160,"x":1920,"y":0,"scale":$scale,"transform":0,"reserved":$headless_reserved,"activeWorkspace":{"id":11,"name":"11"}}]
 JSON
   else
-    printf '[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"name":"1"}}]\n'
+    special='{"name":""}'
+    [[ ${MOCK_SELECTION_STATE:-} != special-overlay ]] || special='{"name":"special:test","id":-99}'
+    printf '[{"id":1,"name":"DP-1","width":1920,"height":1080,"x":0,"y":0,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"id":%s,"name":"%s"},"specialWorkspace":%s}]\n' "$source_workspace" "$source_workspace" "$special"
   fi
   exit 0
 fi
@@ -177,7 +188,25 @@ if [[ ${1:-} == -j && ${2:-} == clients ]]; then
   else
     monitor=1; focused_x=100; target_x=1000
   fi
-  printf '[{"address":"0xabc","mapped":true,"hidden":false,"at":[%s,50],"size":[800,600],"workspace":{"id":%s,"name":"%s"},"floating":false,"monitor":%s,"class":"focused-app","xwayland":false,"pinned":false,"fullscreen":0,"fullscreenClient":0,"focusHistoryID":0},{"address":"0xdef","mapped":true,"hidden":false,"at":[%s,%s],"size":[600,500],"workspace":{"id":%s,"name":"%s"},"floating":false,"monitor":%s,"class":"selected-app","xwayland":false,"pinned":false,"fullscreen":0,"fullscreenClient":0,"focusHistoryID":1}]\n' "$focused_x" "$workspace" "$workspace" "$monitor" "$target_x" "$target_y" "$workspace" "$workspace" "$monitor"
+  clients=$(printf '[{"address":"0xabc","mapped":true,"hidden":false,"at":[%s,50],"size":[800,600],"workspace":{"id":%s,"name":"%s"},"floating":false,"monitor":%s,"class":"focused-app","xwayland":false,"pinned":false,"fullscreen":0,"fullscreenClient":0,"focusHistoryID":0},{"address":"0xdef","mapped":true,"hidden":false,"at":[%s,%s],"size":[600,500],"workspace":{"id":%s,"name":"%s"},"floating":false,"monitor":%s,"class":"selected-app","xwayland":false,"pinned":false,"fullscreen":0,"fullscreenClient":0,"focusHistoryID":1}]\n' "$focused_x" "$workspace" "$workspace" "$monitor" "$target_x" "$target_y" "$workspace" "$workspace" "$monitor")
+  jq -c --arg fixture "${MOCK_SELECTION_STATE:-}" '
+    def alternate: .[1] | .address = "0xf00" | .focusHistoryID = 0;
+    if $fixture == "inactive-overlap" then
+      . + [(alternate | .workspace = {name:"2",id:2})]
+    elif $fixture == "inactive-contained" then
+      . + [(alternate | .workspace = {name:"2",id:2} | .at = [1090,190] | .size = [220,170])]
+    elif $fixture == "inactive-only" then
+      .[1].workspace = {name:"2",id:2}
+    elif $fixture == "ambiguous" then . + [alternate]
+    elif $fixture == "unknown-output" then . + [(alternate | .monitor = 99)]
+    elif $fixture == "conflicting-workspace" then . + [(alternate | .workspace.id = 2)]
+    elif $fixture == "pinned-overlay" then . + [(alternate | .pinned = true)]
+    elif $fixture == "special-overlay" then . + [(alternate | .workspace = {name:"special:test",id:-99})]
+    elif $fixture == "wrong-monitor" then . + [(alternate | .monitor = 3)]
+    elif $fixture == "second-monitor" then
+      .[1] |= (.monitor = 3 | .workspace = {name:"4",id:4})
+    else . end
+  ' <<<"$clients"
   exit 0
 fi
 if [[ ${1:-} == -j && ${2:-} == workspaces ]]; then
@@ -236,6 +265,7 @@ if [[ ${MOCK_PICKER_HANG:-0} == 1 ]]; then
 fi
 ((keep_freeze)) && printf '%s\n' "$freeze_pid"
 [[ ${MOCK_PICKER_CANCEL:-0} == 0 ]] || exit 1
+: >"$MOCK_STATE/picker-returned"
 case ${1:-region} in
   region) printf '1100,200 200x150\n' ;;
   windows) printf '1000,100 600x500\n' ;;
@@ -294,6 +324,7 @@ chmod +x "$BIN"/* "$SCRIPT"
 WATCHDOG=()
 run_capture() {
   PATH="$BIN:$PATH" \
+  HOME="$TEST_DIR/home" \
   MOCK_STATE="$STATE" \
   MOCK_TEST_DIR="$TEST_DIR" \
   XDG_RUNTIME_DIR="$TEST_DIR" \
@@ -338,6 +369,70 @@ result=$(run_capture --window)
 grep -q 'picker windows' "$STATE/log"
 grep -q 'grim -g 2920,100 600x500' "$STATE/log"
 [[ ! -f $STATE/created && ! -f $STATE/moved ]]
+
+# The picker only identifies a rectangle. Resolve its owner against the
+# active workspace of each monitor, in both selection modes.
+for mode in --region --window; do
+  for fixture in inactive-overlap wrong-monitor second-monitor; do
+    expected_monitor=DP-1
+    [[ $fixture != second-monitor ]] || expected_monitor=DP-2
+    result=$(MOCK_SELECTION_STATE=$fixture run_capture "$mode" --diagnose)
+    jq -e --arg monitor "$expected_monitor" '.window == "0xdef" and .monitor == $monitor' \
+      <<<"$result" >/dev/null
+  done
+  for fixture in inactive-only ambiguous unknown-output conflicting-workspace pinned-overlay special-overlay switched switched-after-create; do
+    : >"$STATE/log"
+    rm -f "$STATE/picker-returned"
+    if MOCK_SELECTION_STATE=$fixture run_capture "$mode" >/dev/null 2>&1; then
+      echo "expected selection failure ($mode, $fixture)" >&2; exit 1
+    fi
+    if grep -Eq 'moveworkspacetomonitor .*RETINA-|^grim |^wl-copy ' "$STATE/log"; then
+      echo "invalid selection reached capture ($mode, $fixture)" >&2; exit 1
+    fi
+    [[ ! -f $STATE/created && ! -f $STATE/moved ]]
+  done
+done
+result=$(MOCK_SELECTION_STATE=inactive-contained run_capture --region --diagnose)
+jq -e '.window == "0xdef"' <<<"$result" >/dev/null
+
+# Both Shell launchers opt in to reading the current persisted layout entry.
+mkdir -p "$TEST_DIR/home/.config/omarchy"
+settings="$TEST_DIR/home/.config/omarchy/shell.json"
+for entry in \
+  '"mark.retina-screenshot"' \
+  '{"id":"mark.retina-screenshot","saveScreenshot":false}' \
+  '{"id":"mark.retina-screenshot","copyToClipboard":false}' \
+  '{"id":"mark.retina-screenshot","copyToClipboard":false,"saveScreenshot":false}' \
+  '{"id":"mark.retina-screenshot","copyToClipboard":"true","saveScreenshot":null}'; do
+  printf '{"version":1,"bar":{"layout":{"right":[%s]}}}\n' "$entry" >"$settings"
+  : >"$STATE/log"
+  case $entry in
+    *'"saveScreenshot":false}'|*'"saveScreenshot":null}' ) save=0 ;;
+    *) save=1 ;;
+  esac
+  case $entry in
+    *'"copyToClipboard":false'*|*'"copyToClipboard":"true"'*) copy=0 ;;
+    *) copy=1 ;;
+  esac
+  before=$(find "$OUT" -maxdepth 1 -type f | wc -l)
+  if ((copy || save)); then
+    run_capture --omarchy-settings >/dev/null
+    [[ $(find "$OUT" -maxdepth 1 -type f | wc -l) == "$((before + save))" ]]
+    [[ $(grep -c '^wl-copy ' "$STATE/log" || true) == "$copy" ]]
+  else
+    if run_capture --omarchy-settings >/dev/null 2>&1 ||
+       grep -Eq '^(picker |hyprctl |grim |wl-copy )' "$STATE/log"; then
+      echo "disabled destinations reached capture" >&2; exit 1
+    fi
+  fi
+done
+for malformed in '{}' '{"version":1,"bar":{"layout":{"left":["mark.retina-screenshot"],"right":["mark.retina-screenshot"]}}}'; do
+  printf '%s\n' "$malformed" >"$settings"
+  if run_capture --omarchy-settings >/dev/null 2>&1 ||
+     grep -Eq '^(picker |hyprctl |grim |wl-copy )' "$STATE/log"; then
+    echo "missing or conflicting settings reached capture" >&2; exit 1
+  fi
+done
 
 : >"$STATE/log"
 result=$(MOCK_LATE_Y_SHIFT=1 RETINASHOT_SETTLE_DELAY_OVERRIDE=0.5 run_capture)

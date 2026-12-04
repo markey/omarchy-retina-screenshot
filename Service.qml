@@ -36,7 +36,7 @@ Item {
     onTriggered: {
       captureProcess.command = [
         "timeout", "--foreground", "--signal=TERM", "--kill-after=75s", "180s",
-        root.scriptPath, root.pendingMode, "--scale", "2"
+        root.scriptPath, root.pendingMode, "--scale", "2", "--omarchy-settings"
       ]
       captureProcess.running = true
     }

@@ -4,7 +4,7 @@
   <p><strong>Beautiful screenshots. Crisp text. Every detail.</strong></p>
 
   <p>
-    <a href="https://github.com/markey/omarchy-retina-screenshot/releases"><img src="https://img.shields.io/badge/version-1.1.12-f97360" alt="Version 1.1.12"></a>
+    <a href="https://github.com/markey/omarchy-retina-screenshot/releases"><img src="https://img.shields.io/badge/version-1.1.13-f97360" alt="Version 1.1.13"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f5b342" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/Omarchy-4.x-22272e" alt="Omarchy 4.x">
     <img src="https://img.shields.io/badge/Hyprland-0.55%2B-58e1ff" alt="Hyprland 0.55 or newer">
@@ -72,10 +72,10 @@ omarchy plugin validate ~/.config/omarchy/plugins/mark.retina-screenshot
 omarchy plugin enable mark.retina-screenshot right
 ```
 
-Left-clicking the bar camera opens Omarchy's frozen-screen region picker. The
-pointer changes to the normal selection cursor; drag a rectangle entirely inside
-the window you want. Right-clicking opens the save/clipboard options panel, with
-separate **Select a region** and **Select a whole window** buttons.
+Left-click the bar camera and drag a rectangle inside the window you want.
+Right-click for **Select a region**, **Select a whole window**, and the save and
+clipboard settings. The bar, capture shortcuts, and panel all use those
+settings. Both destinations start enabled. Turning both off prevents capture.
 
 ## Hyprland 0.57 selectors
 
