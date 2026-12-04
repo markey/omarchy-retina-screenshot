@@ -4,7 +4,7 @@
   <p><strong>Beautiful screenshots. Crisp text. Every detail.</strong></p>
 
   <p>
-    <a href="https://github.com/markey/omarchy-retina-screenshot/releases"><img src="https://img.shields.io/badge/version-1.1.10-f97360" alt="Version 1.1.10"></a>
+    <a href="https://github.com/markey/omarchy-retina-screenshot/releases"><img src="https://img.shields.io/badge/version-1.1.11-f97360" alt="Version 1.1.11"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f5b342" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/Omarchy-4.x-22272e" alt="Omarchy 4.x">
     <img src="https://img.shields.io/badge/Hyprland-0.55%2B-58e1ff" alt="Hyprland 0.55 or newer">
@@ -94,8 +94,9 @@ reports an interrupted capture as a failure and returns the windows by tracking
 the selected window's address, even if Omarchy has changed the workspace number.
 
 If the source display stays disconnected or restoration cannot be verified,
-the plugin reports the failure and keeps the temporary output and its runtime
-`state.json`. Once the source display is available, use the recorded target
+the plugin discards the capture and picker files, reports the failure, and keeps
+the temporary output and its runtime `state.json`. Once the source display is
+available, use the recorded target
 window to identify its current workspace. Move the workspace back and verify
 that it arrived before removing `RETINA-SCREENSHOT` or starting another capture.
 

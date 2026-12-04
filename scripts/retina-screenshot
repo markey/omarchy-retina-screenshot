@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.1.10"
+VERSION="1.1.11"
 SCALE=2
 SETTLE_DELAY="${RETINASHOT_SETTLE_DELAY:-1.0}"
 RESTORE_DELAY="${RETINASHOT_RESTORE_DELAY:-0.12}"
@@ -646,6 +646,9 @@ finish() {
 
   if [[ -n $RUNTIME_DIR && -d $RUNTIME_DIR ]]; then
     if ((RESTORE_FAILED)); then
+      # Keep the recovery record without retaining the unpublished capture or picker output.
+      rm -f -- "$RUNTIME_DIR/capture.png" "$RUNTIME_DIR/selection" ||
+        printf 'retina-screenshot: could not remove temporary capture files from %s\n' "$RUNTIME_DIR" >&2
       printf 'retina-screenshot: %s; recovery state: %s/state.json\n' "$ERROR_MESSAGE" "$RUNTIME_DIR" >&2
     else
       rm -rf -- "$RUNTIME_DIR"

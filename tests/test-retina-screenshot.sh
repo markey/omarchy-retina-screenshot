@@ -414,17 +414,30 @@ grep -q 'moveworkspacetomonitor name:23 DP-1' "$STATE/log"
 [[ ! -f $STATE/created && ! -f $STATE/moved ]]
 rm -f "$STATE/renumbered"
 
-# A failed restoration must not destroy the output holding the user's windows.
-: >"$STATE/log"
-if MOCK_RESTORE_FAIL=1 run_capture >/dev/null 2>&1; then
-  echo "expected restoration failure" >&2; exit 1
-fi
-[[ -f $STATE/created && -f $STATE/moved ]]
-! grep -q 'output remove' "$STATE/log"
-grep -q 'temporary output retained for recovery' "$STATE/log"
-freeze_pid=$(tail -n1 "$TEST_DIR/freeze-pids")
-! kill -0 "$freeze_pid" 2>/dev/null
-rm -f "$STATE/created" "$STATE/moved" "$STATE/output-name"
+# Keep only the recovery record when restoration fails, including clipboard-only captures.
+for save_option in --save --no-save; do
+  : >"$STATE/log"
+  if MOCK_RESTORE_FAIL=1 run_capture "$save_option" >/dev/null 2>&1; then
+    echo "expected restoration failure ($save_option)" >&2; exit 1
+  fi
+  grep -q '^grim -g ' "$STATE/log"
+  [[ -f $STATE/created && -f $STATE/moved ]]
+  ! grep -q 'output remove\|^wl-copy ' "$STATE/log"
+  grep -q 'temporary output retained for recovery' "$STATE/log"
+  recovery_dirs=("$TEST_DIR"/retina-screenshot.*/)
+  [[ ${#recovery_dirs[@]} == 1 ]]
+  jq -e '.temporaryOutput == "RETINA-SCREENSHOT" and .monitor == "DP-1"' \
+    "${recovery_dirs[0]}state.json" >/dev/null
+  [[ $(find "${recovery_dirs[0]}" -mindepth 1 -printf '%f\n') == state.json ]]
+  freeze_pid=$(tail -n1 "$TEST_DIR/freeze-pids")
+  ! kill -0 "$freeze_pid" 2>/dev/null
+  (
+    exec 8>"$TEST_DIR/retina-screenshot.lock"
+    flock -n 8
+  )
+  rm -rf -- "${recovery_dirs[0]}"
+  rm -f "$STATE/created" "$STATE/moved" "$STATE/output-name"
+done
 
 # Successful capture hides the pointer before sampling and restores it afterward.
 : >"$STATE/log"
